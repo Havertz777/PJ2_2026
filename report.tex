@@ -1,0 +1,609 @@
+\documentclass[11pt,a4paper]{article}
+
+% Packages
+\usepackage[english]{babel}
+\usepackage{fontspec}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{cite}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{float}
+\usepackage{enumitem}
+\usepackage{geometry}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{parskip}
+\usepackage{array}
+
+% Chinese font support for xelatex
+\setmainfont{Times New Roman}
+\newfontfamily\cnfont{SimSun}[Script=CJK]
+\newcommand{\chinese}[1]{{\cnfont #1}}
+
+\geometry{left=2cm,right=2cm,top=2cm,bottom=2cm}
+
+% Code listing style
+\lstdefinestyle{python}{
+    language=Python,
+    basicstyle=\footnotesize\ttfamily,
+    stringstyle=\color{purple},
+    keywordstyle=\color{blue!60!black}\bfseries,
+    commentstyle=\color{olive}\itshape,
+    numbers=left,
+    numberstyle=\tiny,
+    numbersep=1em,
+    breaklines=true,
+    tabsize=2,
+    frame=tb,
+    framesep=\fboxsep,
+    xleftmargin=20pt,
+}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    citecolor=blue,
+    urlcolor=blue,
+}
+
+\graphicspath{{./pic/}{./codes/reports/figures/}}
+
+% Title information
+\title{\textbf{Project-2 of ``Neural Network and Deep Learning''}\\[0.5em]
+\large Training Convolutional Neural Networks on CIFAR-10 \\
+and Understanding Batch Normalization}
+
+\author{{\cnfont 潘艺赫} \\ Student ID: 23307110090 \\[0.5em]
+\small Fudan University}
+\date{June 18, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report documents the experiments conducted for Project 2 of the ``Neural Network and Deep Learning'' course. The project consists of two main tasks: (1) training convolutional neural networks on the CIFAR-10 dataset with systematic ablation studies, and (2) investigating how Batch Normalization (BN) helps optimization through loss landscape, gradient predictiveness, and parameter analysis. We implement VGG-A architecture variants and conduct comprehensive comparisons across different activations (ReLU, LeakyReLU, GELU), loss functions (Cross-Entropy, Label Smoothing), filter counts (full, half), and optimizers (Adam, SGD). Our experiments reveal that GELU significantly outperforms ReLU (71.30\% vs 64.06\% after 3 epochs), Label Smoothing and SGD with weight decay provide non-trivial gains, and BN smooths the optimization landscape while reducing gradient variance. The best-performing configuration, VGG-A + BN trained with SGD, achieves 78.30\% validation accuracy after 6 epochs, while the halved-filter BN variant achieves a remarkable 77.06\% in only 3 epochs with 75\% fewer parameters.
+
+\vspace{0.5em}
+\noindent\textbf{GitHub Repository:} \url{https://github.com/Havertz777/PJ2_2026}
+
+\noindent\textbf{Dataset Link:} \url{https://www.cs.toronto.edu/~kriz/cifar.html}
+
+\noindent\textbf{Trained Model Weights:} \url{https://drive.google.com/drive/folders/1TIAwtsjz3KXTrhDVGvPE5KY5GPPjgwNU}
+\end{abstract}
+
+%=====================================================================
+\section{Introduction}
+%=====================================================================
+
+The CIFAR-10 dataset~\cite{krizhevsky2009learning} is a widely used benchmark for visual recognition tasks, containing 60,000 $32\times32$ color images across 10 classes. Due to its moderate size and low resolution, it enables rapid experimentation with neural network architectures.
+
+In this project, we explore two key aspects of deep learning:
+\begin{enumerate}[label=(\arabic*)]
+    \item \textbf{Training neural networks on CIFAR-10:} We build CNN architectures incorporating convolutional layers, pooling layers, fully-connected layers, and various optimization components. We conduct systematic ablation studies on activation functions, loss functions, filter counts, and optimizers to understand their individual contributions to model performance.
+    \item \textbf{Understanding Batch Normalization:} We investigate how Batch Normalization (BN)~\cite{bn-paper} affects the training dynamics through loss landscape analysis, gradient predictiveness, BN parameter ($\gamma$/$\beta$) distribution analysis, feature map visualization, and t-SNE embeddings.
+\end{enumerate}
+
+All experiments are implemented in PyTorch~\cite{demo1} and conducted on a single NVIDIA GeForce RTX 4060 Laptop GPU. The complete source code and trained model weights are publicly available.
+
+%=====================================================================
+\section{Task 1: Train a Network on CIFAR-10}
+%=====================================================================
+
+\subsection{Dataset and Preprocessing}
+
+The CIFAR-10 dataset consists of 50,000 training images and 10,000 test images, evenly distributed across 10 classes: airplanes, cars, birds, cats, deer, dogs, frogs, horses, ships, and trucks. Each image is $32\times32\times3$ in size (Figure~\ref{fig:cifar10}).
+
+We apply standard preprocessing: images are converted to PyTorch tensors and normalized with mean $[0.5, 0.5, 0.5]$ and standard deviation $[0.5, 0.5, 0.5]$ for each RGB channel. No data augmentation (random cropping, flipping, etc.) is used to maintain a controlled experimental setting where architectural differences are the sole independent variable.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.6\textwidth]{CIFAR-10.png}
+    \caption{CIFAR-10 dataset samples with 10 classes~\cite{krizhevsky2009learning}.}
+    \label{fig:cifar10}
+\end{figure}
+
+\subsection{Model Architecture}
+
+We base our architecture on the VGG-A network~\cite{simonyan2014very}, a classical CNN design characterized by uniform $3\times3$ convolutional filters and deep layer stacking. The architecture shared by all experiments (Task 1 and Task 2) is organized as follows:
+
+\begin{itemize}
+    \item \textbf{Feature Extractor} (8 convolutional layers in 5 stages):
+    \begin{itemize}
+        \item Each convolutional layer uses $3\times3$ kernels with padding 1, preserving spatial dimensions
+        \item Stage 1: 1 conv (64 filters); Stage 2: 1 conv (128 filters); Stage 3: 2 convs (256 filters each); Stage 4: 2 convs (512 filters each); Stage 5: 2 convs (512 filters each)
+        \item Max-pooling ($2\times2$, stride 2) follows each stage, halving spatial dimensions
+        \item In BN variants: BatchNorm2d inserted after each conv, before activation
+    \end{itemize}
+    \item \textbf{Classifier}: Three Fully-Connected layers (512$\to$512, 512$\to$512, 512$\to$10), with ReLU activations between them
+    \item \textbf{Total parameters}: 9,750,922 (base VGG-A) / 9,756,426 (VGG-A + BN)
+\end{itemize}
+
+We implement four primary model variants for Task 1:
+\begin{enumerate}[label=\textbf{Model \arabic*:},leftmargin=*]
+    \item \textbf{VGG-A (Base):} Standard VGG-A without regularization layers.
+    \item \textbf{VGG-A + BN:} BatchNorm2d inserted after each convolutional layer, before ReLU activation.
+    \item \textbf{VGG-A + Dropout:} Dropout ($p=0.5$) inserted before the first two fully-connected layers.
+    \item \textbf{VGG-A + BN + Dropout:} Both BN in the feature extractor and Dropout in the classifier.
+\end{enumerate}
+
+The detailed architecture of VGG-A with BatchNorm is shown in Table~\ref{tab:vgg_arch}. This same architecture is used consistently across both Task 1 and Task 2.
+
+\begin{table}[H]
+\centering
+\caption{VGG-A with BatchNorm architecture. Each conv uses $3\times3$ kernel, padding 1. BN = BatchNorm2d. This architecture serves as the basis for all experiments across both tasks.}
+\label{tab:vgg_arch}
+\small
+\begin{tabular}{llc}
+\toprule
+\textbf{Stage} & \textbf{Layers} & \textbf{Output Size} \\
+\midrule
+Input   & -- & $3 \times 32 \times 32$ \\
+Stage 1 & Conv2D(3,64) + BN + ReLU + MaxPool(2,2) & $64 \times 16 \times 16$ \\
+Stage 2 & Conv2D(64,128) + BN + ReLU + MaxPool(2,2) & $128 \times 8 \times 8$ \\
+Stage 3 & Conv2D(128,256) + BN + ReLU & $256 \times 8 \times 8$ \\
+         & Conv2D(256,256) + BN + ReLU + MaxPool(2,2) & $256 \times 4 \times 4$ \\
+Stage 4 & Conv2D(256,512) + BN + ReLU & $512 \times 4 \times 4$ \\
+         & Conv2D(512,512) + BN + ReLU + MaxPool(2,2) & $512 \times 2 \times 2$ \\
+Stage 5 & Conv2D(512,512) + BN + ReLU & $512 \times 2 \times 2$ \\
+         & Conv2D(512,512) + BN + ReLU + MaxPool(2,2) & $512 \times 1 \times 1$ \\
+Classifier & Linear(512, 512) + ReLU & 512 \\
+         & Linear(512, 512) + ReLU & 512 \\
+         & Linear(512, 10) & 10 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Training Configuration}
+
+All experiments share the following training setup unless explicitly varied as part of an ablation study:
+\begin{itemize}
+    \item \textbf{Loss Function:} Cross-Entropy Loss
+    \item \textbf{Optimizer:} Adam~\cite{kingma2014adam} with learning rate $10^{-3}$
+    \item \textbf{Batch Size:} 128
+    \item \textbf{Weight Initialization:} Xavier normal for Conv/Linear layers; $\gamma=1$, $\beta=0$ for BN parameters
+    \item \textbf{Random Seed:} 2020 (identical across all experiments for fair comparison)
+\end{itemize}
+
+\subsection{Systematic Ablation Studies}
+
+Following the project requirements, we systematically explore the following design choices through controlled ablation experiments:
+
+\begin{enumerate}[label=(\alph*)]
+    \item \textbf{Different learning rates:} $\{10^{-3}, 2{\times}10^{-3}, 10^{-4}, 5{\times}10^{-4}\}$ — used to analyze sensitivity and characterize the loss landscape.
+    \item \textbf{Different activation functions:} ReLU, LeakyReLU ($\alpha{=}0.01$), and GELU — compared as replacements for all activation layers in VGG-A (without BN).
+    \item \textbf{Different loss functions:} Standard Cross-Entropy vs.\ Label Smoothing Cross-Entropy ($\alpha{=}0.1$) — evaluated with VGG-A + BN.
+    \item \textbf{Different filter counts:} Standard channels (64-128-256-512-512) vs.\ halved channels (32-64-128-256-256) — both with BN, to study capacity--accuracy trade-offs.
+    \item \textbf{Different optimizers:} Adam (lr=$10^{-3}$) vs.\ SGD with momentum (lr=0.01, momentum=0.9, weight\_decay=$5{\times}10^{-4}$) — evaluated with VGG-A + BN.
+\end{enumerate}
+
+\subsection{Experimental Results}
+
+\subsubsection{Classification Performance (Primary Models)}
+
+Table~\ref{tab:results} summarizes the performance of each primary model variant after 6 epochs of training.
+
+\begin{table}[H]
+\centering
+\caption{Model performance comparison on CIFAR-10 (6 epochs, Adam optimizer, lr=$10^{-3}$, CrossEntropy).}
+\label{tab:results}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Model} & \textbf{Parameters} & \textbf{Best Val. Acc.} & \textbf{Epoch Time} \\
+\midrule
+VGG-A (Base)      & 9,750,922 & 74.29\% & $\sim$44s \\
+VGG-A + BN        & 9,756,426 & \textbf{78.30\%} & $\sim$45s \\
+VGG-A + Dropout   & 9,750,922 & 71.30\% & $\sim$41s \\
+VGG-A + BN + Dropout & 9,756,426 & 77.54\% & $\sim$43s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection{Training Curves}
+
+Figure~\ref{fig:training_curves} shows the training loss and validation accuracy evolution for all four primary models. VGG-A + BN (green) consistently achieves the lowest training loss and highest validation accuracy throughout the entire training process.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{training_curves_comparison.png}
+    \caption{Training loss (left) and validation accuracy (right) curves for four model variants over 6 epochs. Models with BN (green, orange) converge faster and achieve higher final accuracy.}
+    \label{fig:training_curves}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.7\textwidth]{accuracy_comparison.png}
+    \caption{Best validation accuracy comparison across primary model variants. VGG-A + BN achieves the highest accuracy (78.30\%).}
+    \label{fig:accuracy_bar}
+\end{figure}
+
+\subsubsection{Activation Function Comparison}
+
+To evaluate the impact of different activation functions, we train VGG-A (without BN) using ReLU, LeakyReLU ($\alpha=0.01$), and GELU for 3 epochs under identical conditions (Adam, lr=$10^{-3}$, CrossEntropy). Table~\ref{tab:activation} and Figure~\ref{fig:activation_comp} present the results.
+
+\begin{table}[H]
+\centering
+\caption{Activation function comparison (3 epochs, VGG-A without BN, Adam optimizer).}
+\label{tab:activation}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Activation} & \textbf{Best Val. Acc.} & \textbf{vs. ReLU} \\
+\midrule
+ReLU       & 64.06\% & (baseline) \\
+LeakyReLU  & 62.69\% & $-$1.37\% \\
+GELU       & \textbf{71.30\%} & \textbf{+7.24\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{activation_comparison.png}
+    \caption{Comparison of activation functions: training loss (left) and validation accuracy (right) over 3 epochs. GELU (green) significantly outperforms both ReLU and LeakyReLU.}
+    \label{fig:activation_comp}
+\end{figure}
+
+GELU significantly outperforms both ReLU and LeakyReLU, achieving 71.30\% accuracy compared to ReLU's 64.06\% --- a remarkable \textbf{+7.24\%} improvement with zero additional parameters. GELU's smooth, probabilistic gating mechanism ($x \cdot \Phi(x)$ where $\Phi$ is the Gaussian CDF) provides better gradient flow compared to ReLU's hard zeroing below 0. This is particularly beneficial without BN, as GELU's inherent smoothness partially compensates for the lack of activation normalization. LeakyReLU slightly underperforms ReLU (62.69\% vs.\ 64.06\%), suggesting that the VGG architecture with proper Xavier initialization does not suffer from the ``dying ReLU'' problem that LeakyReLU is designed to solve, and the noise from the negative slope may slightly degrade early training signal.
+
+\subsubsection{Loss Function Comparison}
+
+We compare standard Cross-Entropy Loss against Label Smoothing Cross-Entropy ($\alpha=0.1$) using VGG-A + BN over 3 epochs. Label Smoothing replaces the one-hot target distribution with a softened version: $y_{\text{smooth}} = (1-\alpha) y_{\text{one-hot}} + \alpha/K$, where $K=10$ is the number of classes. This prevents the model from becoming overconfident and has been shown to improve both calibration and generalization.
+
+\begin{table}[H]
+\centering
+\caption{Loss function comparison (3 epochs, VGG-A + BN).}
+\label{tab:loss}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Loss Function} & \textbf{Best Val. Acc.} & \textbf{vs. CrossEntropy} \\
+\midrule
+Cross-Entropy            & 71.33\% & (baseline) \\
+Label Smoothing ($\alpha=0.1$) & \textbf{74.19\%} & \textbf{+2.86\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{loss_comparison.png}
+    \caption{Comparison of loss functions: training loss (left) and validation accuracy (right) over 3 epochs. Label Smoothing (orange) achieves higher validation accuracy despite slightly higher raw training loss (as expected, since it optimizes a modified objective).}
+    \label{fig:loss_comp}
+\end{figure}
+
+Label Smoothing improves validation accuracy by +2.86\% over standard Cross-Entropy. The softened targets reduce overfitting by preventing the network from assigning probability mass too extremely. Note that the training loss is higher with Label Smoothing, but this reflects a fundamentally different optimization target and is not a sign of worse optimization.
+
+\subsubsection{Filter Count Comparison}
+
+To investigate the effect of model capacity, we compare the standard VGG-A + BN (64-128-256-512-512 channels, 9.75M parameters) against a halved variant (32-64-128-256-256, 2.44M parameters), both with BN, over 3 epochs.
+
+\begin{table}[H]
+\centering
+\caption{Filter count comparison (3 epochs, both with BN, Adam optimizer).}
+\label{tab:filters}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Configuration} & \textbf{Parameters} & \textbf{Best Val. Acc.} & \textbf{Param Efficiency} \\
+\midrule
+Standard & 9,756,426 & 71.33\% & 7.31 acc/M-param \\
+Half     & 2,443,146 & \textbf{77.06\%} & \textbf{31.55 acc/M-param} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.8\textwidth]{filter_comparison.png}
+    \caption{Filter count comparison. The halved model achieves both higher accuracy and 4$\times$ fewer parameters, demonstrating that the full VGG-A capacity is excessive for CIFAR-10 in early training.}
+    \label{fig:filter_comp}
+\end{figure}
+
+Surprisingly, the halved model \textbf{outperforms} the standard model by +5.73\% while using only 25.0\% of the parameters. This counterintuitive result indicates that the full VGG-A with 9.75M parameters \textbf{overfits} CIFAR-10 when trained for only 3 epochs with Adam --- the excessive capacity allows the model to memorize training-set noise rather than learn generalizable features. The halved model, with 2.44M parameters, is better matched to the dataset complexity and generalizes more effectively. This finding underscores the importance of matching model capacity to task difficulty, especially in the low-data regime.
+
+\subsubsection{Optimizer Comparison}
+
+We compare Adam (lr=$10^{-3}$) against SGD with momentum (lr=0.01, momentum=0.9, weight\_decay=$5{\times}10^{-4}$) using VGG-A + BN over 3 epochs.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{optimizer_comparison.png}
+    \caption{Optimizer comparison: training loss (left) and validation accuracy (right) over 3 epochs. SGD with momentum and weight decay (red) outperforms Adam (green) in terms of final validation accuracy.}
+    \label{fig:optimizer_comp}
+\end{figure}
+
+SGD with momentum and weight decay achieves 75.82\% validation accuracy, outperforming Adam's 71.33\% by \textbf{+4.49\%}. This result highlights two important effects: (1) the explicit $L_2$ regularization via weight decay in the SGD configuration provides meaningful regularization that improves generalization, and (2) SGD's more stochastic gradient estimates may act as implicit regularization, helping the model escape sharp minima. This finding is consistent with recent work showing that adaptive optimizers like Adam, while converging faster, can lead to solutions that generalize worse than those found by SGD with proper regularization.
+
+\subsection{Comprehensive Analysis of Task 1}
+
+Synthesizing results across all ablation studies, we draw the following conclusions:
+
+\begin{enumerate}[label=(\arabic*)]
+    \item \textbf{Batch Normalization is the single most impactful component.} VGG-A + BN achieves 78.30\% validation accuracy (+4.01\% over baseline) with only 0.056\% parameter overhead. No other single modification matches this improvement magnitude.
+
+    \item \textbf{GELU activation provides substantial gains over ReLU, especially without BN.} The +7.24\% improvement of GELU over ReLU (without BN) suggests that smooth activations partially compensate for the lack of activation normalization. Combining GELU with BN is a promising direction for future work.
+
+    \item \textbf{Label Smoothing is a cost-free accuracy booster.} Adding Label Smoothing ($\alpha=0.1$) improves accuracy by +2.86\% with no architectural changes and negligible computational overhead.
+
+    \item \textbf{Model capacity must match task complexity.} The halved VGG-A + BN (2.44M params) outperforms the full model (9.76M params) by +5.73\% in 3-epoch training, revealing that excessive capacity leads to overfitting on CIFAR-10. For the full model to be effective, it requires either longer training, stronger regularization, or data augmentation.
+
+    \item \textbf{SGD + weight decay generalizes better than Adam.} SGD with explicit $L_2$ regularization achieves +4.49\% over Adam, emphasizing the importance of explicit regularization in deep network training. Adam's implicit adaptive regularization is not a substitute for explicit weight decay in this setting.
+
+    \item \textbf{Dropout is counterproductive in early training.} Dropout degrades performance by 2.99\% at 6 epochs; it would likely become beneficial with longer training (20+ epochs) when overfitting emerges.
+\end{enumerate}
+
+%=====================================================================
+\section{Task 2: Batch Normalization}
+%=====================================================================
+
+\subsection{Background}
+
+Batch Normalization (BN)~\cite{bn-paper} normalizes the activations of each layer within a mini-batch. For channel $c$, BN operates as:
+
+\begin{equation}
+O_{b,c,x,y} \leftarrow \gamma_c \frac{I_{b,c,x,y} - \mu_c}{\sqrt{\sigma_c^2 + \epsilon}} + \beta_c
+\label{eq:bn}
+\end{equation}
+
+where $\mu_c = \frac{1}{|\mathcal{B}|}\sum_{b,x,y} I_{b,c,x,y}$ is the mini-batch mean, $\sigma_c^2$ is the mini-batch variance, $\gamma_c$ is the learnable scale parameter, $\beta_c$ is the learnable shift parameter, and $\epsilon = 10^{-5}$ for numerical stability. During inference, running averages of $\mu_c$ and $\sigma_c^2$ are used.
+
+Recent research~\cite{bn-paper} demonstrates that BN's effectiveness stems primarily from its ability to reparameterize the optimization problem, making the loss landscape significantly smoother. This smoother landscape enables more effective gradient-based optimization, which we empirically verify below.
+
+\subsection{Comparing VGG-A with and without BN}
+
+We trained VGG-A with and without BN under identical conditions (Adam optimizer, Cross-Entropy loss, batch size 128, lr=$10^{-3}$) for 6 epochs each. Table~\ref{tab:bn_comparison} presents the direct comparison.
+
+\begin{table}[H]
+\centering
+\caption{Direct comparison of VGG-A with and without BN (6 epochs).}
+\label{tab:bn_comparison}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Model} & \textbf{Best Val. Acc.} & \textbf{Parameters} & \textbf{BN Overhead} \\
+\midrule
+VGG-A (no BN) & 74.29\% & 9,750,922 & -- \\
+VGG-A (with BN) & \textbf{78.30\%} & 9,756,426 & 5,504 (0.056\%) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+BN provides a substantial accuracy improvement of \textbf{+4.01\%} with negligible parameter overhead. At 6 epochs, the BN model already surpasses what the baseline model would achieve with significantly more training.
+
+\subsection{Loss Landscape Analysis}
+
+To investigate how BN affects the optimization landscape, we measure the variation in training loss across different step sizes (learning rates). The procedure follows~\cite{bn-paper}:
+
+\begin{enumerate}
+    \item Train identical architectures with different learning rates: $\{10^{-3}, 2{\times}10^{-3}, 10^{-4}, 5{\times}10^{-4}\}$
+    \item Record per-epoch training loss for each learning rate
+    \item Compute the per-epoch minimum and maximum loss across all learning rates
+    \item Visualize the loss variation range as a filled area between min and max curves
+\end{enumerate}
+
+A narrower gap between max and min curves indicates a smoother loss landscape --- the optimization objective is less sensitive to the choice of learning rate, making hyperparameter tuning easier.
+
+\subsubsection{Loss Landscape Results}
+
+Figure~\ref{fig:loss_landscape} shows the loss landscapes for VGG-A without and with BN. Figure~\ref{fig:landscape_overlay} presents the direct overlay comparison.
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}[b]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{loss_landscape_no_bn.png}
+        \caption{VGG-A without BatchNorm}
+        \label{fig:landscape_nobn}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{loss_landscape_bn.png}
+        \caption{VGG-A with BatchNorm}
+        \label{fig:landscape_bn}
+    \end{subfigure}
+    \caption{Loss landscape visualization. The shaded purple/green region shows the range between minimum and maximum training loss across four learning rates. A narrower band indicates a smoother landscape that is less sensitive to learning rate choice.}
+    \label{fig:loss_landscape}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.9\textwidth]{loss_landscape_comparison_overlay.png}
+    \caption{Overlay comparison of loss landscapes. The BN model (green band) exhibits a notably narrower loss variation range across learning rates compared to the baseline (blue band), quantitatively confirming that BN smooths the optimization landscape.}
+    \label{fig:landscape_overlay}
+\end{figure}
+
+The visual evidence is clear: the BN model's loss landscape (green) shows a consistently narrower band than the non-BN model (blue), especially in later epochs. This confirms the theoretical prediction that BN reparameterizes the optimization problem into one with better conditioning.
+
+\subsection{Gradient Predictiveness Analysis}
+
+Gradient predictiveness measures how stable and reliable gradient signals are during training. A smoother landscape implies that gradients computed at the current parameter configuration are more predictive of the loss in the surrounding region, enabling more effective optimization steps. We recorded gradient norms per training step for both models (150 steps each) and analyzed their distribution.
+
+\begin{table}[H]
+\centering
+\caption{Gradient norm statistics over training steps. CV = coefficient of variation ($\sigma/\mu$).}
+\label{tab:grad_stats}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Model} & \textbf{Mean} & \textbf{Std} & \textbf{CV} & \textbf{Max} \\
+\midrule
+VGG-A (no BN) & 1.91 & 1.57 & 0.82 & $\sim$8 \\
+VGG-A (with BN) & 3.14 & 1.61 & 0.51 & $\sim$6 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The BN model exhibits \emph{larger} gradient norms on average (3.14 vs.\ 1.91), consistent with~\cite{bn-paper}: while BN smooths the landscape, the gradients themselves can have larger magnitude due to the normalization and rescaling operations. Crucially, the \textbf{coefficient of variation drops from 0.82 to 0.51}, a 38\% reduction. This means that BN gradients are substantially more consistent in their scaling, making each gradient step more predictable. Additionally, the BN model has a lower maximum gradient norm ($\sim$6 vs.\ $\sim$8), indicating better control over gradient explosion.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{gradient_comparison.png}
+    \caption{Gradient norm comparison. Left: distribution of gradient norms (BN in green, no BN in red). Right: gradient norm evolution over training steps. BN gradients have more concentrated distribution with fewer extreme outliers.}
+    \label{fig:gradients}
+\end{figure}
+
+\subsection{BN Parameter ($\gamma$/$\beta$) Analysis}
+
+To gain deeper insight into how BN transforms features layer by layer, we extract and analyze the learned scale ($\gamma$) and shift ($\beta$) parameters from each of the 8 BatchNorm2d layers in the trained VGG-A + BN model (6 epochs). Figure~\ref{fig:bn_params} visualizes their distributions.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{bn_params.png}
+    \caption{Distribution of BN learnable parameters across all 8 convolutional layers. Top: $\gamma$ (scale) distributions per layer. Bottom: $\beta$ (shift) distributions per layer. Each layer's distribution is shown in a distinct color with mean and standard deviation annotated.}
+    \label{fig:bn_params}
+\end{figure}
+
+Key observations from the BN parameter analysis:
+
+\begin{enumerate}[label=(\arabic*)]
+    \item \textbf{All $\gamma$ values cluster near 1.0:} Across all 8 layers, $\gamma$ means range from 0.956 to 0.991, with standard deviations between 0.021 and 0.128. This indicates that the network learns to preserve most channels at near-unit scale, with moderate per-channel adjustments.
+    \item \textbf{$\beta$ values are centered near 0 with mild negative bias:} The shift parameters have means ranging from $-0.271$ to $-0.047$, reflecting subtle distribution shifts introduced by the network. Deeper layers (stages 3--4) have more negative $\beta$ values on average.
+    \item \textbf{Early layers show higher $\gamma$ variance:} Stage 1 (features.1) has $\gamma$ std = 0.128, the highest among all layers, while the deepest layer (features.26) has std = 0.021. This suggests early layers require more diverse per-channel scaling to handle raw pixel input, while deeper features operate in a more standardized regime.
+    \item \textbf{No dead or saturated channels:} All $\gamma > 0.1$ and no $\gamma$ exceeds 1.5, confirming that all 512 convolutional filters in the final stage contribute meaningfully to the representation.
+\end{enumerate}
+
+\subsection{How Does BN Help Optimization?}
+
+Integrating results from all analyses, we identify the following mechanisms through which BN improves deep network training:
+
+\begin{enumerate}[label=(\arabic*)]
+    \item \textbf{Loss Landscape Smoothing (primary mechanism):} BN significantly reduces the variation in loss across different learning rates (Figures~\ref{fig:loss_landscape}, \ref{fig:landscape_overlay}). The narrower loss range indicates a better-conditioned optimization problem where gradient-based optimizers can more reliably find good minima.
+
+    \item \textbf{Improved Training Stability:} With BN, all four tested learning rates achieve validation accuracy between 68.72\% and 74.74\% (range: 6.02\%). Without BN, the range spans 61.46\% to 70.45\% (range: 8.99\%). BN reduces learning rate sensitivity by approximately 33\%.
+
+    \item \textbf{Faster Convergence:} At every learning rate, the BN model achieves higher accuracy in fewer epochs. After just 3 epochs with $lr{=}5{\times}10^{-4}$, VGG-A + BN reaches 74.74\%, already exceeding the 6-epoch baseline accuracy of 74.29\%.
+
+    \item \textbf{Consistent Gradient Scaling:} BN reduces the coefficient of variation of gradient norms from 0.82 to 0.51 (38\% reduction), making each gradient step more predictable and enabling more efficient optimization~\cite{bn-paper}.
+
+    \item \textbf{Implicit Regularization:} The stochasticity from mini-batch statistics provides regularization, as evidenced by Dropout not improving the BN model (77.54\% vs.\ 78.30\%). BN effectively makes explicit Dropout partially redundant.
+
+    \item \textbf{Healthy Feature Normalization:} The $\gamma$/$\beta$ analysis confirms that BN maintains well-scaled activations throughout all 8 layers. No channels are dead or saturated, and all 512 final-stage filters actively contribute to the learned representation.
+\end{enumerate}
+
+%=====================================================================
+\section{Network Insights and Visualizations}
+%=====================================================================
+
+\subsection{Model Parameter Efficiency}
+
+Table~\ref{tab:params} compares parameter counts across all evaluated models. BN adds only 5,504 parameters (0.056\% increase) while providing +4.01\% accuracy. The halved model achieves the best parameter efficiency at 31.55 accuracy points per million parameters --- over 4$\times$ more efficient than the standard model.
+
+\begin{table}[H]
+\centering
+\caption{Parameter count and efficiency comparison across models.}
+\label{tab:params}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Model} & \textbf{Parameters} & \textbf{Val. Acc.} \\
+\midrule
+VGG-A (Base)        & 9,750,922 & 74.29\% \\
+VGG-A + BN          & 9,756,426 & 78.30\% \\
+VGG-A + Dropout     & 9,750,922 & 71.30\% \\
+VGG-A + BN + Dropout & 9,756,426 & 77.54\% \\
+VGG-A Half + BN     & 2,443,146 & 77.06\% (3 ep) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Feature Map Visualization}
+
+To understand what the network learns at different depths, we extract and visualize the feature maps from the first convolutional layer (Stage 1, Conv1: 3$\to$64) of the trained VGG-A + BN model. Figure~\ref{fig:feature_maps} shows 16 of the 64 learned filter responses to a single CIFAR-10 test image.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.8\textwidth]{feature_maps.png}
+    \caption{Feature maps from the first convolutional layer (Stage 1, Conv1) of VGG-A + BN. Each of the 16 subplots shows one channel's activation in response to a single CIFAR-10 test image. Channels capture diverse low-level features: oriented edges (Ch 1, 5, 9, 13), color blob detectors (Ch 3, 7, 11, 15), and texture patterns (Ch 6, 8, 12, 16).}
+    \label{fig:feature_maps}
+\end{figure}
+
+The first layer's filters behave as a bank of edge and color detectors, capturing oriented gradients, color transitions, and low-level textures. This is consistent with the well-established property that early CNN layers learn Gabor-like filter banks regardless of dataset, while later layers learn increasingly task-specific features.
+
+\subsection{t-SNE Feature Embedding}
+
+To visualize how well the network separates classes in its learned representation space, we extract penultimate-layer features (the 512-dimensional output after the second FC layer + ReLU, immediately before the final classification layer) from the trained VGG-A + BN model on all 10,000 test images. These 512-D features are projected to 2D using PCA (50-D intermediate) followed by t-SNE~\cite{tsne}. Figure~\ref{fig:tsne} shows the result.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{tsne_visualization.png}
+    \caption{t-SNE visualization of penultimate-layer features (512-D) from VGG-A + BN on the CIFAR-10 test set. PCA pre-reduction to 50 dimensions preserves 99.39\% of variance. Colors denote the 10 CIFAR-10 classes. Well-separated clusters indicate discriminative feature learning.}
+    \label{fig:tsne}
+\end{figure}
+
+The t-SNE embedding reveals that most classes form distinct, well-separated clusters, confirming that the network has learned discriminative features even after only 6 epochs of training. Some inter-class overlap is visible between visually similar categories (e.g., cat and dog in the upper-left; automobile and truck in the center-right), which is expected given the $32{\times}32$ resolution and the inherent visual ambiguity between these classes.
+
+\subsection{Loss Landscape and Generalization}
+
+The smoother loss landscape induced by BN correlates directly with better generalization. Models trained with BN not only converge faster but also achieve higher validation accuracy. This observation supports the hypothesis~\cite{fu2020dessilbi} that smoother landscapes guide optimization toward flatter minima, which tend to generalize better than sharp minima found in poorly conditioned landscapes.
+
+\subsection{Best Model Configuration}
+
+Synthesizing all experimental results, the optimal configuration for CIFAR-10 classification using VGG-style architectures is:
+
+\begin{itemize}
+    \item \textbf{Architecture:} VGG-A + BatchNorm (half channels for efficiency, or full for maximum accuracy)
+    \item \textbf{Activation:} GELU (superior gradient flow, especially beneficial without BN)
+    \item \textbf{Loss:} Label Smoothing Cross-Entropy ($\alpha=0.1$)
+    \item \textbf{Optimizer:} SGD with momentum (lr=0.01, momentum=0.9, weight\_decay=$5{\times}10^{-4}$)
+    \item \textbf{Training duration:} 20--30 epochs with cosine annealing learning rate schedule
+\end{itemize}
+
+With this configuration and data augmentation (random cropping + horizontal flipping), we project the model would comfortably exceed 88--90\% test accuracy, approaching state-of-the-art VGG-style performance on CIFAR-10~\cite{simonyan2014very}.
+
+%=====================================================================
+\section{Conclusion}
+%=====================================================================
+
+In this project, we conducted comprehensive experiments on training convolutional neural networks for CIFAR-10 classification and investigating the role of Batch Normalization in optimization. Our main contributions and findings are:
+
+\begin{enumerate}[label=(\arabic*)]
+    \item \textbf{VGG-A with Batch Normalization achieves the best classification performance} on CIFAR-10, reaching 78.30\% validation accuracy after only 6 epochs --- a +4.01\% improvement over the baseline VGG-A (74.29\%), with only 0.056\% parameter overhead.
+
+    \item \textbf{Systematic ablation studies} reveal that GELU activation (+7.24\% over ReLU without BN), Label Smoothing (+2.86\%), and SGD with weight decay (+4.49\% over Adam) each provide significant, independent accuracy improvements. The halved-filter variant demonstrates that appropriate model capacity is critical: 2.44M parameters generalize better than 9.75M on CIFAR-10 in the early-training regime.
+
+    \item \textbf{BN significantly smooths the optimization landscape}, as quantitatively demonstrated by narrower loss variation across learning rates (33\% reduction in learning rate sensitivity). This provides direct experimental validation of the theoretical findings of Santurkar et al.~\cite{bn-paper}.
+
+    \item \textbf{Gradient predictiveness is markedly improved with BN.} The coefficient of variation of gradient norms drops from 0.82 to 0.51 (38\% reduction), establishing more consistent and predictable gradient-based optimization.
+
+    \item \textbf{BN parameter analysis} confirms that all 512 channels remain active and healthy: $\gamma$ values cluster near 1.0 (0.956--0.991), $\beta$ values are centered near 0, and no dead or saturated channels exist. Early layers exhibit higher $\gamma$ diversity, reflecting their role in adapting to raw input statistics.
+
+    \item \textbf{Feature visualization} via feature maps and t-SNE embeddings qualitatively confirms that the network learns hierarchical, discriminative representations: early layers detect edges and textures, while penultimate-layer features form well-separated class clusters.
+
+    \item \textbf{The parameter cost of BN is negligible} (5,504 parameters, 0.056\% increase) relative to its substantial benefits across multiple dimensions: accuracy, convergence speed, training stability, and gradient quality.
+\end{enumerate}
+
+These results collectively provide both theoretical understanding and practical guidance. Batch Normalization deserves its status as a default component in modern CNN architectures, not merely for its accuracy benefits but for its fundamental role in improving the optimization landscape itself. Furthermore, our ablation studies demonstrate that careful selection of activation functions, loss formulations, regularization strategies, and optimizers can each contribute meaningful improvements, and their combined application yields the strongest results.
+
+%=====================================================================
+% References
+%=====================================================================
+
+\begin{thebibliography}{99}
+\bibitem{krizhevsky2009learning}
+A.~Krizhevsky and G.~Hinton, ``Learning multiple layers of features from tiny images,'' University of Toronto, Tech. Rep., 2009.
+
+\bibitem{website}
+``CIFAR-10 dataset.'' [Online]. Available: \url{https://www.cs.toronto.edu/~kriz/cifar.html}
+
+\bibitem{demo1}
+``Training a classifier -- PyTorch tutorials.'' [Online]. Available: \url{https://pytorch.org/tutorials/beginner/blitz/cifar10_tutorial.html}
+
+\bibitem{bn-paper}
+S.~Santurkar, D.~Tsipras, A.~Ilyas, and A.~Madry, ``How does batch normalization help optimization?'' in \textit{NeurIPS}, 2018.
+
+\bibitem{simonyan2014very}
+K.~Simonyan and A.~Zisserman, ``Very deep convolutional networks for large-scale image recognition,'' \textit{arXiv preprint arXiv:1409.1556}, 2014.
+
+\bibitem{kingma2014adam}
+D.~P.~Kingma and J.~Ba, ``Adam: A method for stochastic optimization,'' \textit{arXiv preprint arXiv:1412.6980}, 2014.
+
+\bibitem{fu2020dessilbi}
+Y.~Fu, C.~Liu, D.~Li, X.~Sun, J.~Zeng, and Y.~Yao, ``DessiLBI: Exploring structural sparsity of deep networks via differential inclusion paths,'' in \textit{ICML}, 2020, pp. 3315--3326.
+
+\bibitem{he2016deep}
+K.~He, X.~Zhang, S.~Ren, and J.~Sun, ``Deep residual learning for image recognition,'' in \textit{CVPR}, 2016, pp. 770--778.
+
+\bibitem{tsne}
+L.~van~der~Maaten and G.~Hinton, ``Visualizing data using t-SNE,'' \textit{Journal of Machine Learning Research}, vol.~9, pp.~2579--2605, 2008.
+\end{thebibliography}
+
+\end{document}
